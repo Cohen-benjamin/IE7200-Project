@@ -21,6 +21,7 @@ MIN_PER_HOUR = 60
 
 # Label for the homogeneous M1 fleet. A name, not a number, so it is allowed here.
 VAN_NAME = "Van"
+STRAIGHT_TRUCK_NAME = "Straight Truck"   # M2 second vehicle type
 
 
 # frozen=True: after creation, fields cannot be reassigned (inst.capacity_ft3 = 1
@@ -68,7 +69,12 @@ class Params:
         max_duty_min: cap on driving + unloading per route (min).
         window_start_min: earliest delivery start, minutes after midnight.
         window_end_min: latest delivery completion, minutes after midnight.
-        vehicle_types: available vehicle classes (M1: Van only).
+        vehicle_types: available vehicle classes (M2: Van first, then Straight Truck).
+        dock_open_min: departure time of the first dock wave, minutes after
+            midnight. None = no dock waves (M1 behaviour).
+        dock_bays: loading bays; this many vehicles depart per wave. None = no dock.
+        dock_load_min_per_vehicle: minutes a bay needs to load one vehicle,
+            i.e. the gap between waves. None = no dock.
     """
 
     drive_min_per_mile: float
@@ -79,6 +85,11 @@ class Params:
     # A tuple (immutable) rather than a list, so the fleet list can't be edited.
     # ``tuple[VehicleType, ...]`` = "any number of VehicleType objects".
     vehicle_types: tuple[VehicleType, ...]
+    # None (not 0) means "no dock waves": the M1 meaning, and it makes a forgotten
+    # value fail loudly in departure_slots instead of silently departing at midnight.
+    dock_open_min: float | None = None
+    dock_bays: float | None = None
+    dock_load_min_per_vehicle: float | None = None
 
     # @property: used like an attribute (params.max_span_min), not a call.
     # It is computed on demand, so it can never disagree with the window fields.
@@ -108,6 +119,26 @@ class Params:
         # {name!r} prints the name with quotes, which makes typos visible.
         raise KeyError(f"unknown vehicle type: {name!r}")
 
+    def departure_slots(self, n: int) -> list[float]:
+        """Departure times of the first n vehicles leaving the depot dock.
+
+        Inputs:
+            n: number of vehicles (count, >= 0).
+        Output:
+            list of n departure times, minutes after midnight, earliest first.
+            Vehicle i leaves with wave i // dock_bays, and each wave starts
+            dock_load_min_per_vehicle after the previous one, so with 2 bays,
+            first wave 300 and 90 min per vehicle: 300, 300, 390, 390, 480, ...
+        Raises ValueError if n < 0 or the dock parameters are not set.
+        """
+        if n < 0:
+            raise ValueError(f"n must be >= 0, got {n}")
+        if self.dock_open_min is None or self.dock_bays is None or self.dock_load_min_per_vehicle is None:
+            raise ValueError("dock parameters are not set (no dock waves in these Params)")
+        # i // dock_bays = which wave vehicle i is in (bays vehicles per wave).
+        return [self.dock_open_min + (i // self.dock_bays) * self.dock_load_min_per_vehicle
+                for i in range(n)]
+
 
 def load_params(parameters_csv: Path) -> Params:
     """Build Params from ``parameters.csv`` (columns: Parameter, Value, ...).
@@ -115,8 +146,8 @@ def load_params(parameters_csv: Path) -> Params:
     Inputs:
         parameters_csv: path to the parameters CSV.
     Output:
-        Params with a single Van vehicle type (M1). Dock-wave and Straight
-        Truck rows are ignored (Milestone 2).
+        Params with two vehicle types, Van first then Straight Truck, and the
+        three dock-wave values (DockOpenMin, DockBays, DockLoadMinPerVehicle).
     Units: speed mph -> drive_min_per_mile (min/mi); the rest as in the CSV.
     """
     # Read the CSV, make the "Parameter" column the row label, and keep only the
@@ -138,6 +169,13 @@ def load_params(parameters_csv: Path) -> Params:
         unload_min_per_ft3=val("UnloadRateMinPerFt3"),  # min/ft3
         min_unload_min=val("MinUnloadTimeMin"),       # min per order
     )
+    # The truck shares the van's per-order floor (MinUnloadTimeMin) but has its own capacity and rate.
+    truck = VehicleType(
+        name=STRAIGHT_TRUCK_NAME,
+        capacity_ft3=val("StraightTruckCapacity"),                # ft3
+        unload_min_per_ft3=val("StraightTruckUnloadRateMinPerFt3"),  # min/ft3
+        min_unload_min=val("MinUnloadTimeMin"),                   # min per order
+    )
     return Params(
         # 60 min/hr divided by mph gives min/mi (40 mph -> 1.5 min/mi).
         drive_min_per_mile=MIN_PER_HOUR / val("SpeedMPH"),
@@ -145,6 +183,9 @@ def load_params(parameters_csv: Path) -> Params:
         max_duty_min=val("MaxDutyTimeMin"),            # DOT drive + unload cap
         window_start_min=val("DeliveryWindowOpenMin"),   # minutes after midnight
         window_end_min=val("DeliveryWindowCloseMin"),    # minutes after midnight
-        # One-element tuple: the trailing comma is what makes it a tuple.
-        vehicle_types=(van,),
+        # Van first: any code that takes the first type still gets the M1 vehicle.
+        vehicle_types=(van, truck),
+        dock_open_min=val("DockOpenMin"),                          # minutes after midnight
+        dock_bays=val("DockBays"),                                 # bays
+        dock_load_min_per_vehicle=val("DockLoadMinPerVehicle"),    # min per vehicle per bay
     )

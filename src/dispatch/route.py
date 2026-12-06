@@ -33,7 +33,11 @@ class RouteMetrics:
         slack_volume_ft3: vehicle capacity - volume_ft3 (ft3).
         slack_drive_min: max_drive_min - drive_min (min).
         slack_duty_min: max_duty_min - duty_min (min).
-        slack_span_min: max_span_min - span_min (min).
+        slack_span_min: span_limit_min - span_min (min).
+        service_start_min: when service at the first stop begins, minutes after
+            midnight. The window opening if no departure time was given.
+        span_limit_min: span allowed = window_end_min - service_start_min (min).
+            Equals max_span_min if no departure time was given.
     """
 
     miles_total: float  # miles driven including both depot legs
@@ -47,6 +51,8 @@ class RouteMetrics:
     slack_drive_min: float  # room left under the drive limit
     slack_duty_min: float  # room left under the duty limit
     slack_span_min: float  # room left under the span limit
+    service_start_min: float  # minutes after midnight when the first delivery starts
+    span_limit_min: float  # span allowed from that start to the window end
 
     # @property: use it like a field (m.feasible), without brackets.
     @property
@@ -119,6 +125,8 @@ def route_metrics(
     orders_on_route: Sequence[int],
     instance: Instance,
     vehicle: VehicleType,
+    *,
+    depart_min: float | None = None,
 ) -> RouteMetrics:
     """Measure one route: depot -> sequence[0] -> ... -> sequence[-1] -> depot.
 
@@ -129,6 +137,12 @@ def route_metrics(
             of a location's orders (that location's orders split across vans).
         instance: problem instance; limits come from instance.params.
         vehicle: the VehicleType doing the route (capacity, unload rule).
+        depart_min: when the vehicle leaves the depot (minutes after midnight),
+            keyword only. None = no departure time: service starts when the
+            window opens and the span limit is max_span_min (M1 behaviour).
+            Given: service starts at max(window_start_min, depart_min + drive
+            to the first stop) and the span limit is window_end_min minus that.
+            An empty route ignores it (nothing leaves).
     Output:
         RouteMetrics (miles, minutes, ft3) with slack on all four constraints.
         Raises ValueError for invalid input (see _check_inputs).
@@ -173,6 +187,18 @@ def route_metrics(
     # Span = from first delivery to end of last: inter-stop driving + unloading.
     span_min = float(miles_interstop) * p.drive_min_per_mile + unload_min
 
+    # --- Service start and span limit ---------------------------------------
+    if depart_min is None or len(sequence) == 0:
+        # No departure time (M1), or nothing leaves: the window opens the day.
+        service_start_min = p.window_start_min
+        span_limit_min = p.max_span_min          # same expression as before, so M1 slack is unchanged
+    else:
+        # First leg only: depot -> first stop. Waiting for the window to open is allowed;
+        # arriving after it opens eats into the window.
+        first_leg_min = d[depot, sequence[0]] * p.drive_min_per_mile
+        service_start_min = max(p.window_start_min, depart_min + first_leg_min)
+        span_limit_min = p.window_end_min - service_start_min
+
     # Pack every number into one frozen result. Slack = limit minus usage.
     return RouteMetrics(
         miles_total=float(miles_total),
@@ -185,5 +211,7 @@ def route_metrics(
         slack_volume_ft3=vehicle.capacity_ft3 - volume_ft3,
         slack_drive_min=p.max_drive_min - drive_min,
         slack_duty_min=p.max_duty_min - duty_min,
-        slack_span_min=p.max_span_min - span_min,
+        slack_span_min=span_limit_min - span_min,
+        service_start_min=float(service_start_min),
+        span_limit_min=float(span_limit_min),
     )

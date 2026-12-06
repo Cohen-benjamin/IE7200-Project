@@ -2,8 +2,8 @@
 
 Why this validator exists
 -------------------------
-- The brief (sections 6 and 8) grades an automated pytest that re-checks
-  every route of the final plan; a plan that fails cannot get full credit.
+- The brief (sections 6 and 8) requires every route of the final plan to be re-checked;
+  a plan that fails cannot get full credit.
 - It is a SECOND, independent implementation: it never imports route.py and
   never calls VehicleType.unload_time_min, so one bug would have to be made
   twice to slip through.
@@ -15,9 +15,47 @@ Plan CSV format (rows in visit order)
     route_id, vehicle, LocationIndex, OrderIndex,
     miles_total, miles_interstop, drive_min, unload_min, duty_min,
     span_min, volume_ft3            <- REPORTED metrics, same on every row
+    depart_min                      <- OPTIONAL: when the route leaves the depot
+                                       (minutes after midnight), same on every row.
+                                       Absent or empty = no departure time, and the
+                                       span limit is the whole window (M1 plans).
+                                       Given = service at the first stop starts at
+                                       max(window open, depart_min + first leg) and
+                                       span must fit before the window closes.
+    wave                            <- OPTIONAL: dock wave number (1, 2, ...), same on every
+                                       row. Only read when check_dock=True.
+    service_start_min               <- OPTIONAL claim: when the first delivery starts.
+                                       Never trusted: recomputed from the matrix and
+                                       reported as metric_mismatch if it differs.
 Each route's first and last row is the depot with OrderIndex empty.
 Consecutive rows at the same location are one stop. Example, depot -> 4 -> 7:
     (0, -) (4, 4) (4, 10) (7, 3) (7, 41) (0, -)
+
+M2 vehicle rules
+----------------
+- Each route is held to ITS OWN vehicle's capacity (1,400 ft3 for the Straight
+  Truck, 3,200 for the Van).
+- "eligibility": an order with RequiresStraightTruck = 1 (read from the instance,
+  never from the plan file) must be on a Straight Truck route. Off by default
+  (enforce_eligibility=False) because M1 plans put every order on a Van.
+- A location may be visited by two DIFFERENT routes (e.g. location 7: order 41 on
+  a truck, order 3 on a van). "repeat_stop" is per route, so that is legal.
+
+M2 dock rules (only with check_dock=True; each has its own code)
+----------------------------------------------------------------
+The dock opens at dock_open_min and releases vehicles dock_bays at a time, one
+wave every dock_load_min_per_vehicle. A departure is "on the grid" if it equals
+open + k * load for a whole number k >= 0; its wave is then k + 1.
+- "missing_departure": a route has no depart_min or no wave.
+- "dock_slot": a departure is not on the grid, or more than dock_bays routes
+  share one departure time.
+- "window": service starts at max(window_start, depart_min + drive to the first
+  stop), recomputed from the distance matrix, and the span must end by
+  window_end. (This is the same departure-aware limit that is called "span" when
+  check_dock is off, so earlier behaviour does not change.)
+- "wave_mismatch": the wave column is not k + 1 for the route's departure.
+The grid is rebuilt here from the three dock values; Params.departure_slots is
+not used, so this stays an independent check.
 
 Units: miles, minutes, ft3.
 """
@@ -28,7 +66,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from dispatch.ingest.data import Instance
-from dispatch.ingest.params import Params
+from dispatch.ingest.params import STRAIGHT_TRUCK_NAME, VAN_NAME, Params
 
 # The numbers a plan claims for each route (names in the plan file).
 METRIC_COLS = ["miles_total", "miles_interstop", "drive_min", "unload_min",
@@ -51,7 +89,9 @@ class Violation:
 
 
 def validate_plan(plan: pd.DataFrame, instance: Instance, params: Params,
-                  metric_tol: float = 1e-6) -> list[Violation]:
+                  metric_tol: float = 1e-6, *,
+                  enforce_eligibility: bool = False,
+                  check_dock: bool = False) -> list[Violation]:
     """Check a plan against raw data and return EVERY problem found.
 
     Inputs:
@@ -59,9 +99,22 @@ def validate_plan(plan: pd.DataFrame, instance: Instance, params: Params,
         instance: loaded instance (distance matrix, orders table).
         params: limits to enforce; instance.params is NOT used.
         metric_tol: allowed |reported - recomputed| per metric (float noise).
+        enforce_eligibility: keyword only. False (default) = M1 behaviour: any
+            order may ride any vehicle. True = M2: orders with
+            RequiresStraightTruck = 1 must be on a Straight Truck route.
+        check_dock: keyword only. False (default) = M1 behaviour: departures
+            are optional and not checked against the dock. True = M2: every
+            route needs depart_min and wave, departures must be on the dock
+            grid with at most dock_bays routes per time, and the wave must
+            agree (codes missing_departure, dock_slot, window, wave_mismatch).
+            Needs the three dock values in params, or ValueError is raised.
     Output:
         list of Violation; empty list = valid plan. `plan` is not modified.
     """
+    if check_dock and (params.dock_open_min is None or params.dock_bays is None
+                       or params.dock_load_min_per_vehicle is None):
+        raise ValueError("check_dock=True needs dock_open_min, dock_bays and "
+                         "dock_load_min_per_vehicle in params")
     # Step 0: a missing column makes every later check meaningless, so stop here.
     missing = [c for c in REQUIRED_COLS if c not in plan.columns]
     if missing:
@@ -81,7 +134,9 @@ def validate_plan(plan: pd.DataFrame, instance: Instance, params: Params,
         # Step 3: the numbers only make sense for a sound route, so skip them otherwise.
         if not problems and not broken:
             out += _check_numbers(int(route_id), rows, stops, orders, vehicle,
-                                  instance, params, metric_tol)
+                                  instance, params, metric_tol, enforce_eligibility, check_dock)
+    if check_dock:
+        out += _check_dock_capacity(df, params, metric_tol)   # needs every route at once, so it is a plan-level check
     return out                        # empty list = nothing wrong
 
 
@@ -176,13 +231,88 @@ def _check_shape(route_id: int, rows: pd.DataFrame, instance: Instance, params: 
     return out, stops, orders, vehicle, broken
 
 
-def _check_numbers(route_id, rows, stops, orders, vehicle, instance, params, metric_tol):
+def _grid_index(depart: float, params: Params, metric_tol: float):
+    """Which dock slot a departure is: k if depart = open + k * load, else None.
+
+    Inputs: departure (minutes after midnight), params (dock values), metric_tol (min).
+    Output: whole number k >= 0 (0 = first wave), or None if the time is off the
+        grid or before the dock opens.
+    """
+    k = round((float(depart) - params.dock_open_min) / params.dock_load_min_per_vehicle)
+    on_grid = abs(float(depart) - (params.dock_open_min + k * params.dock_load_min_per_vehicle)) <= metric_tol
+    return int(k) if (k >= 0 and on_grid) else None
+
+
+def _check_dock_route(route_id, rows, params, metric_tol):
+    """Route-level dock rules: missing_departure, dock_slot (grid), wave_mismatch.
+
+    Inputs: route id, this route's rows, params, metric_tol.
+    Output: Violations. A route without a departure or wave gets one
+        missing_departure and nothing else; an off-grid departure gets
+        dock_slot and no wave_mismatch (there is no wave to compare with).
+    """
+    first = rows.iloc[0]                                  # claims repeat on every row; read the first
+    depart = first["depart_min"] if "depart_min" in rows.columns else float("nan")
+    wave = first["wave"] if "wave" in rows.columns else float("nan")
+    absent = [name for name, v in (("depart_min", depart), ("wave", wave)) if pd.isna(v)]
+    if absent:
+        return [Violation(route_id, "missing_departure", f"route has no {' and no '.join(absent)}")]
+    k = _grid_index(depart, params, metric_tol)
+    if k is None:
+        return [Violation(route_id, "dock_slot",
+                          f"departure {float(depart):.1f} is not dock_open_min + k * dock_load_min_per_vehicle "
+                          f"({params.dock_open_min:.0f} + k * {params.dock_load_min_per_vehicle:.0f})")]
+    if abs(float(wave) - (k + 1)) > metric_tol:           # wave w leaves at open + (w - 1) * load
+        return [Violation(route_id, "wave_mismatch",
+                          f"wave {float(wave):g} but departure {float(depart):.1f} is wave {k + 1}")]
+    return []
+
+
+def _check_dock_capacity(df, params, metric_tol):
+    """Plan-level dock rule: at most dock_bays routes per departure time.
+
+    Inputs: whole plan table, params, metric_tol.
+    Output: Violations with route_id None, code dock_slot, one per overfull slot.
+        Only on-grid departures are counted (off-grid ones are reported per route).
+    """
+    if "depart_min" not in df.columns:
+        return []                                         # nothing to count; every route is already missing_departure
+    per_slot: dict[int, int] = {}
+    for _, rows in df.groupby("route_id", sort=True):
+        depart = rows["depart_min"].iloc[0]
+        if pd.isna(depart):
+            continue
+        k = _grid_index(depart, params, metric_tol)
+        if k is not None:
+            per_slot[k] = per_slot.get(k, 0) + 1          # one more route leaves in slot k
+    return [Violation(None, "dock_slot",
+                      f"{n} routes leave at {params.dock_open_min + k * params.dock_load_min_per_vehicle:.1f}, "
+                      f"the dock has {params.dock_bays:g} bays")
+            for k, n in sorted(per_slot.items()) if n > params.dock_bays]
+
+
+def _check_numbers(route_id, rows, stops, orders, vehicle, instance, params, metric_tol,
+                   enforce_eligibility=False, check_dock=False):
     """Recompute the route from raw data; check the 4 limits and reported metrics.
 
     Inputs: route id, its rows, stops and orders (from _check_shape), vehicle,
-        instance, params, metric_tol.
-    Output: Violations for limits exceeded ("volume", "drive", "duty", "span")
-        and for reported numbers that differ ("metric_mismatch").
+        instance, params, metric_tol, enforce_eligibility and check_dock
+        (see validate_plan).
+    Output: Violations for limits exceeded ("volume", "drive", "duty", "span";
+        the span limit is called "window" when check_dock is on and the route
+        has a departure), dock rules ("missing_departure", "dock_slot",
+        "wave_mismatch"),
+        for restricted orders on the wrong vehicle ("eligibility"), for a Van
+        route whose unload disagrees with the data file ("unload_vs_data"), and
+        for reported numbers that differ ("metric_mismatch").
+    Unload, by vehicle:
+        The data file's UnloadTime_min is computed at the VAN rate. So the
+        "unload_vs_data" cross-check is applied to Van routes only; on a truck
+        route it would always fail. A truck's unload is still recomputed here,
+        independently, from raw volume, the truck's own rate and the per-order
+        floor, and compared with the plan's claim in "metric_mismatch". Limit:
+        the truck rate comes from params, so this catches a wrong CLAIM, not a
+        wrong rate in the parameters file.
     """
     # --- Rebuild every number from raw data (never trust the plan's claims) -
     d = instance.dist_mi                                 # raw distance matrix (miles)
@@ -210,18 +340,54 @@ def _check_numbers(route_id, rows, stops, orders, vehicle, instance, params, met
     }
     out = []
 
+    # --- Span limit: the window length, or less if the vehicle leaves late -----
+    span_limit = params.window_end_min - params.window_start_min    # e.g. 1080 - 480 = 600
+    span_note = ""                                                  # extra words for the violation text
+    span_code = "span"                                              # label of this limit
+    service_start = params.window_start_min                         # no departure: service starts when the window opens
+    # Optional column: when the route leaves the depot (same value on every row). Not in REQUIRED_COLS.
+    depart = rows["depart_min"].iloc[0] if "depart_min" in rows.columns else float("nan")
+    if not pd.isna(depart) and len(stops) > 0:
+        # First leg only (depot -> first stop), straight from the raw matrix.
+        first_leg = d[instance.depot_index, stops[0]] * rate
+        # Service cannot start before the window opens or before the vehicle arrives.
+        service_start = max(params.window_start_min, float(depart) + first_leg)
+        span_limit = params.window_end_min - service_start         # what is left of the window
+        span_note = f"; leaves at {float(depart):.1f}, service starts at {service_start:.1f}"
+        if check_dock:
+            span_code = "window"       # with a dock schedule this limit is "service must end by window close"
+
     # --- The four limits (label, number to test, its limit) ------------------
     limits = [("volume", "volume_ft3", vehicle.capacity_ft3),
               ("drive", "drive_min", params.max_drive_min),
               ("duty", "duty_min", params.max_duty_min),
-              # span limit = length of the delivery window (e.g. 1080 - 480 = 600)
-              ("span", "span_min", params.window_end_min - params.window_start_min)]
+              (span_code, "span_min", span_limit)]
     for code, key, limit in limits:
         if calc[key] > limit:                            # over the limit by any amount = violation
+            note = span_note if code == span_code else ""
             out.append(Violation(route_id, code,
-                                 f"{key} {calc[key]:.2f} > {limit:.2f} (over by {calc[key] - limit:.2f})"))
+                                 f"{key} {calc[key]:.2f} > {limit:.2f} (over by {calc[key] - limit:.2f}){note}"))
 
-    if abs(float(unload) - file_unload) > UNLOAD_TOL_PER_ORDER * len(orders):
+    # Dock rules: missing_departure, dock_slot (grid), wave_mismatch. ("window" is the span limit above.)
+    if check_dock:
+        out += _check_dock_route(route_id, rows, params, metric_tol)
+
+    # A claimed service start is never trusted: compare it with the one recomputed above.
+    if "service_start_min" in rows.columns and not pd.isna(rows["service_start_min"].iloc[0]):
+        claimed_start = float(rows["service_start_min"].iloc[0])
+        if abs(claimed_start - service_start) > metric_tol:
+            out.append(Violation(route_id, "metric_mismatch",
+                                 f"service_start_min: reported {claimed_start}, recomputed {service_start:.6f}"))
+
+    # Restricted orders need a Straight Truck. The flag comes from the instance, not the plan file.
+    if enforce_eligibility and vehicle.name != STRAIGHT_TRUCK_NAME:
+        restricted = [o for o in orders if instance.orders.loc[o, "RequiresStraightTruck"] == 1]
+        if restricted:
+            out.append(Violation(route_id, "eligibility",
+                                 f"orders {restricted} need a {STRAIGHT_TRUCK_NAME}, route uses {vehicle.name}"))
+
+    # The data file's unload times are Van-rate, so this cross-check only makes sense for Van routes.
+    if vehicle.name == VAN_NAME and abs(float(unload) - file_unload) > UNLOAD_TOL_PER_ORDER * len(orders):
         out.append(Violation(route_id, "unload_vs_data",
                              f"unload formula gives {float(unload):.2f}, data file UnloadTime_min sums to {file_unload:.2f}"))
 
