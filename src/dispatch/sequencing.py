@@ -20,13 +20,29 @@ calls) and ``orders_scored`` (complete visit orders built or costed).
 Key fact (used by exact_sequence)
 ---------------------------------
 For a fixed stop set and fixed orders, volume and unload time are the same
-in every order. The visit order changes only two numbers:
-    total miles       -> drive (<= 660) and duty (<= 840)
-    inter-stop miles  -> span  (<= 600)
-Every limit is "<=". So if order A fails, any order B with total >= A's AND
-inter-stop >= A's must fail too: all of B's metrics are at least A's.
-(M2 caveat: dock-wave departure times make the first depot leg matter on
-its own, which breaks this two-number argument.)
+in every order. The visit order changes only THREE numbers:
+    total miles T       -> drive (<= 660) and duty (<= 840)
+    inter-stop miles I  -> span
+    first-leg miles F   -> d[depot, first stop]; matters only with a departure
+Without a departure (depart_min=None) the span limit is the whole window (600)
+and F does not matter. With one, service starts at
+max(window_start, depart_min + F * min/mi), so the span limit is
+window_end minus that: a longer first leg shrinks the limit.
+Every limit is "<=" and each is monotone in T, I and F. So if order A fails,
+any order B with T_B >= T_A, I_B >= I_A AND F_B >= F_A must fail too:
+  - volume is the same for every order;
+  - drive and duty depend on T only, and T_B >= T_A;
+  - span: span_B >= span_A > limit_A >= limit_B.
+exact_sequence walks orders by rising T, so every earlier failure already has
+T <= T_B; it skips B when some failed order has I and F both <= B's.
+Without a departure F is taken as 0 and this is the old one-number rule.
+
+Mirror skip. A route and its reverse have the same T and I (symmetric matrix),
+but the reverse starts at the old LAST stop, so its F differs. Without a
+departure F is irrelevant and one of each pair is skipped (perm[0] > perm[-1]).
+With a departure we keep the one with the shorter first leg (tie: perm[0] <
+perm[-1]): it has equal T and I and F no larger, so it passes whenever the
+skipped one would. Either way n!/2 orders are costed.
 
 
 Units: miles, minutes, ft3.
@@ -190,6 +206,8 @@ def nn_sequence(
     orders_on_route: Sequence[int],
     instance: Instance,
     vehicle: VehicleType,
+    *,
+    depart_min: float | None = None,
 ) -> SequenceResult:
     """Rung 0: nearest-neighbour tour from the depot, no improvement.
 
@@ -198,6 +216,10 @@ def nn_sequence(
         orders_on_route: OrderIndex values the van carries.
         instance: problem instance.
         vehicle: VehicleType doing the route.
+        depart_min: when the vehicle leaves the depot (minutes after
+            midnight), keyword only. None = no departure time (M1). The tour
+            ignores it (the nearest first stop also has the shortest first
+            leg); it is only used to judge the tour.
     Output:
         SequenceResult, method "nn", proven False, 1 evaluation,
         1 order scored. sequence None if the tour is infeasible.
@@ -206,14 +228,15 @@ def nn_sequence(
         return _empty(orders_on_route, instance, vehicle, NN, False)
     # Rung 0: build the greedy tour, then let route.py judge it (no re-implemented rules here).
     tour = _nearest_neighbor(stops, instance.depot_index, instance)
-    m = route_metrics(tour, orders_on_route, instance, vehicle)
+    m = route_metrics(tour, orders_on_route, instance, vehicle, depart_min=depart_min)
     return _result(tour, m, NN, False, 1, 1)  # False = not proven best; 1 check, 1 order built
 
 
 # --- rung 1: nearest neighbour + 2-opt ------------------------------------------
 
 def _nn_2opt_tour(
-    stops: Sequence[int], instance: Instance, unload_min: float
+    stops: Sequence[int], instance: Instance, unload_min: float,
+    depart_min: float | None = None,
 ) -> tuple[list[int], int]:
     """NN tour from the depot improved by 2-opt on (span excess, total miles).
 
@@ -222,6 +245,9 @@ def _nn_2opt_tour(
         instance: problem instance (distances and the span limit).
         unload_min: unload minutes of the route's orders (min). The same for
             every visit order, so it is passed in, not recomputed.
+        depart_min: departure time (minutes after midnight) or None. With a
+            departure the span limit depends on the FIRST stop, so a reversal
+            that changes the first stop changes the limit too.
     Output: (tour, orders scored = 1 for the NN tour + those 2-opt costed).
     """
     # Step 1: a quick first order from the greedy nearest-neighbour rule.
@@ -232,12 +258,23 @@ def _nn_2opt_tour(
     # Span = inter-stop driving + unloading, so a legal tour can never be
     # made illegal. (Drive and duty depend only on total miles, which 2-opt
     # never raises while the excess is equal, so they cannot newly break.)
-    rate = instance.params.drive_min_per_mile
-    max_span = instance.params.max_span_min
+    params = instance.params
+    rate = params.drive_min_per_mile
+    max_span = params.max_span_min
+    d = instance.dist_mi
+    depot = instance.depot_index
+
+    def span_limit(order):
+        """Span allowed for this order (min): the whole window, or less after a late start."""
+        if depart_min is None:
+            return max_span                       # M1: same value as before
+        # Service starts when the vehicle arrives at the first stop, but not before the window opens.
+        start = max(params.window_start_min, depart_min + d[depot, order[0]] * rate)
+        return params.window_end_min - start
 
     def cost(order):
         span = _interstop_miles(order, instance) * rate + unload_min
-        return (max(0.0, span - max_span), _total_miles(order, instance))
+        return (max(0.0, span - span_limit(order)), _total_miles(order, instance))
 
     tour, n_costed = _two_opt(tour, cost)
     # n_costed already counts the NN tour as 2-opt's starting order.
@@ -249,10 +286,14 @@ def nn_2opt_sequence(
     orders_on_route: Sequence[int],
     instance: Instance,
     vehicle: VehicleType,
+    *,
+    depart_min: float | None = None,
 ) -> SequenceResult:
     """Rung 1: rung 0's tour improved by 2-opt on (span excess, total miles).
 
-    Inputs: as nn_sequence.
+    Inputs: as nn_sequence (including depart_min: the span excess is measured
+        against the departure-aware limit, so reversals that change the first
+        stop are judged correctly).
     Output:
         SequenceResult, method "nn_2opt", proven False. Fewer miles can mean
         MORE inter-stop miles, so 2-opt is span-aware: it never accepts a
@@ -264,11 +305,11 @@ def nn_2opt_sequence(
     # Unload time is the same for every order of the same stops, so measure the
     # starting NN tour once and reuse its unload minutes for 2-opt's span test.
     start = _nearest_neighbor(stops, instance.depot_index, instance)
-    m0 = route_metrics(start, orders_on_route, instance, vehicle)
-    tour, scored = _nn_2opt_tour(stops, instance, m0.unload_min)
+    m0 = route_metrics(start, orders_on_route, instance, vehicle, depart_min=depart_min)
+    tour, scored = _nn_2opt_tour(stops, instance, m0.unload_min, depart_min)
     if tour == start:                         # 2-opt found nothing better: m0 already measures it
         return _result(tour, m0, NN_2OPT, False, 1, scored)
-    m = route_metrics(tour, orders_on_route, instance, vehicle)
+    m = route_metrics(tour, orders_on_route, instance, vehicle, depart_min=depart_min)
     return _result(tour, m, NN_2OPT, False, 2, scored)
 
 
@@ -280,17 +321,22 @@ def exact_sequence(
     instance: Instance,
     vehicle: VehicleType,
     max_exact_stops: int = 10,
+    *,
+    depart_min: float | None = None,
 ) -> SequenceResult:
     """Cheapest feasible order by trying every order (proven result).
 
     Inputs:
         stops, orders_on_route, instance, vehicle: as nn_sequence.
         max_exact_stops: refuse sets larger than this (runtime grows as k!).
+        depart_min: departure time (minutes after midnight) or None. With a
+            departure, reversing a route changes its first leg and so its
+            feasibility: see "Key fact" for the two shortcuts that stay valid.
     Output:
         SequenceResult with method_used "exact" and proven True. sequence is
         the feasible order with fewest total miles (ties: lowest inter-stop
-        miles, then lowest tuple), or None if no order is feasible.
-        Raises ValueError if len(stops) > max_exact_stops.
+        miles, then shortest first leg, then lowest tuple), or None if no
+        order is feasible. Raises ValueError if len(stops) > max_exact_stops.
     """
 
     # Too many stops would take too long (k stops = k! orders), so refuse.
@@ -308,50 +354,82 @@ def exact_sequence(
     # ONLY if the distance A->B always equals B->A. Check that once here.
     # .T is the transposed matrix; array_equal is True if they match exactly.
     symmetric = bool(np.array_equal(instance.dist_mi, instance.dist_mi.T))
+    d = instance.dist_mi
+    depot = instance.depot_index
+    timed = depart_min is not None                # True: the first leg matters (see "Key fact")
 
-    # --- Step 1: list every order with its two mileage numbers --------------
-    scored = []                                   # will hold (total, inter, order)
+    # --- Step 1: list every order with its three mileage numbers ------------
+    scored = []                                   # will hold (total, inter, first, order)
     # permutations(base) yields every possible ordering of the stops,
     # one tuple at a time: (1,2,3), (1,3,2), (2,1,3), (2,3,1), ...
     for perm in itertools.permutations(base):
-        # Keep only one of each mirror pair: 1-2-3 is kept (1 < 3),
-        # its mirror 3-2-1 is skipped (3 > 1). Halves the work.
-        if symmetric and perm[0] > perm[-1]:
-            continue                              # skip this one, go to next
-        # Store total miles (drive and duty), inter-stop miles (span), order.
-        scored.append((_total_miles(perm, instance), _interstop_miles(perm, instance), perm))
+        if symmetric:
+            if timed:
+                # With a departure the reverse has a different first leg. Keep the half of each
+                # mirror pair with the SHORTER first leg (tie: the lower end stop first): equal
+                # total and inter-stop miles, first leg no longer, so it passes whenever the other would.
+                f_here, f_mirror = d[depot, perm[0]], d[depot, perm[-1]]
+                if f_here > f_mirror or (f_here == f_mirror and perm[0] > perm[-1]):
+                    continue
+            elif perm[0] > perm[-1]:
+                # No departure: keep only one of each mirror pair: 1-2-3 is kept (1 < 3),
+                # its mirror 3-2-1 is skipped (3 > 1). Halves the work.
+                continue                          # skip this one, go to next
+        # First leg only matters with a departure; otherwise it is the same 0 for every order.
+        first = float(d[depot, perm[0]]) if timed else 0.0
+        # Store total miles (drive and duty), inter-stop miles (span), first leg, order.
+        scored.append((_total_miles(perm, instance), _interstop_miles(perm, instance), first, perm))
     # Sorting a list of tuples compares the first item, then the second on
-    # ties, then the third: so cheapest total first, then least inter-stop.
+    # ties, and so on: cheapest total first, then least inter-stop, then shortest first leg.
     scored.sort()
 
     # --- Step 2: check orders from cheapest, skipping hopeless ones ---------
     # Shortcut ("Key fact" in the module docstring): we walk in order of
-    # rising total miles. If an earlier order FAILED and this one has at
-    # least as many inter-stop miles, every number of this one is at least
-    # as bad, so it must fail too. We only need to remember the smallest
-    # inter-stop miles among the failures so far.
+    # rising total miles. If an earlier order FAILED and this one has at least
+    # as many inter-stop miles AND at least as long a first leg, every number
+    # of this one is at least as bad, so it must fail too. We remember only the
+    # failed (inter, first) pairs that no other failed pair beats on both numbers.
     evaluations = 0                               # how many full checks we ran
-    min_failed_interstop = float("inf")           # "infinity": nothing failed yet
-    for total, inter, perm in scored:             # unpack each stored tuple
-        if inter >= min_failed_interstop:
-            continue                              # can't pass: don't even check
+    failed: list[tuple[float, float]] = []        # departure mode: smallest failed (inter, first) pairs
+    min_failed_interstop = float("inf")           # no departure: first leg is 0 for all, so one number is enough
+    for total, inter, first, perm in scored:      # unpack each stored tuple
+        if timed:
+            if any(f_inter <= inter and f_first <= first for f_inter, f_first in failed):
+                continue                          # can't pass: don't even check
+        elif inter >= min_failed_interstop:       # (the cheap one-number test M1 has always used)
+            continue
         # Ask route.py for the real verdict on all four limits.
-        m = route_metrics(perm, orders_on_route, instance, vehicle)
+        m = route_metrics(perm, orders_on_route, instance, vehicle, depart_min=depart_min)
         evaluations += 1                          # one more full check done
         if m.feasible:
             # First legal order in cheapest-first order = cheapest legal
             # order. proven=True because every cheaper order was ruled out.
             return SequenceResult(perm, m, EXACT, True, evaluations, len(scored))
-        # It failed: remember its inter-stop miles for the shortcut above.
-        min_failed_interstop = inter
+        # It failed: drop remembered pairs this one beats, then remember it.
+        if timed:
+            failed = [(fi, ff) for fi, ff in failed if not (inter <= fi and first <= ff)]
+            failed.append((inter, first))
+        else:
+            min_failed_interstop = inter
 
     # --- Step 3: nothing passed (proof that the set is infeasible) ----------
     # Report the order with the fewest inter-stop miles (the best span any
     # order can get), so the caller can see how far off it is.
     # key=... sorts by inter-stop (s[1]), then total (s[0]), then the order
     # (s[2]); [2] at the end takes just the order out of the winning tuple.
-    closest = min(scored, key=lambda s: (s[1], s[0], s[2]))[2]
-    m = route_metrics(closest, orders_on_route, instance, vehicle)
+    if timed:
+        # With a departure the best span is not just the least inter-stop miles: the order must also END
+        # early. Unload is the same for every order, so the finish time ranks them like the span excess.
+        rate = instance.params.drive_min_per_mile
+        window_start = instance.params.window_start_min
+
+        def finish(s):
+            start = max(window_start, depart_min + s[2] * rate)    # when service starts at the first stop
+            return (start + s[1] * rate, s[0], s[3])               # finish of the driving, then total, then order
+        closest = min(scored, key=finish)[3]
+    else:
+        closest = min(scored, key=lambda s: (s[1], s[0], s[3]))[3]
+    m = route_metrics(closest, orders_on_route, instance, vehicle, depart_min=depart_min)
     evaluations += 1
     # sequence=None means "no legal order"; proven=True because we checked all.
     return SequenceResult(None, m, EXACT, True, evaluations, len(scored))
@@ -359,7 +437,7 @@ def exact_sequence(
 
 # --- registry and dispatcher ------------------------------------------------------
 
-# Every rung by name, so benchmarks and solvers can select one.
+# Every rung by name, so solvers can select one.
 METHODS: dict[str, Callable[..., SequenceResult]] = {  # name -> function; lets the caller choose a method by text
     "nn": nn_sequence,
     "nn_2opt": nn_2opt_sequence,
@@ -374,6 +452,8 @@ def best_sequence(
     vehicle: VehicleType,
     method: str,
     max_exact_stops: int = 10,
+    *,
+    depart_min: float | None = None,
 ) -> SequenceResult:
     """Sequence a stop set with an explicitly chosen rung.
 
@@ -384,6 +464,8 @@ def best_sequence(
         method: required; a key of METHODS ("nn", "nn_2opt", "exact").
         max_exact_stops: size limit for exact search; used only when
             method is "exact", ignored otherwise.
+        depart_min: departure time (minutes after midnight) or None (no
+            departure, M1 behaviour). Passed to every method.
     Output:
         SequenceResult of the chosen method. Raises ValueError for an
         unknown method name (and exact_sequence raises ValueError if the
@@ -393,6 +475,7 @@ def best_sequence(
     if method not in METHODS:
         raise ValueError(f"unknown method {method!r}; choose from {sorted(METHODS)}")
     if method == "exact":
-        return exact_sequence(stops, orders_on_route, instance, vehicle, max_exact_stops)
+        return exact_sequence(stops, orders_on_route, instance, vehicle, max_exact_stops,
+                              depart_min=depart_min)
     # Look up the function by name, then call it with the same inputs.
-    return METHODS[method](stops, orders_on_route, instance, vehicle)
+    return METHODS[method](stops, orders_on_route, instance, vehicle, depart_min=depart_min)

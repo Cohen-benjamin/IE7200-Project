@@ -7,7 +7,10 @@ it was made (method name, runtime). Every solver returns one
 
 The CSV written by ``Solution.to_csv`` is the plan format that
 ``validate.validate_plan`` reads (rows in visit order, a depot row at both
-ends of each route, one row per order). This module does not import
+ends of each route, one row per order). Two columns are M2 extras that
+repeat on every row of a route: ``depart_min`` (when the vehicle leaves the
+depot, minutes after midnight) and ``wave`` (dock wave number). An empty cell
+means "no departure time" (every M1 plan). This module does not import
 validate.py: the validator must stay independent of the code it checks.
 
 Units: miles, minutes, ft3; utilization in percent.
@@ -29,7 +32,7 @@ METRIC_COLS = ["miles_total", "miles_interstop", "drive_min", "unload_min",
                "duty_min", "span_min", "volume_ft3"]
 # Column order of the plan CSV file.
 CSV_COLS = ["route_id", "vehicle", "LocationIndex", "OrderIndex",
-            *METRIC_COLS, "method", "runtime_s"]
+            *METRIC_COLS, "depart_min", "wave", "method", "runtime_s"]
 # The four limits: (label, metric that uses it up, its slack = room left).
 LIMITS = [("volume", "volume_ft3", "slack_volume_ft3"),
           ("drive", "drive_min", "slack_drive_min"),
@@ -48,6 +51,10 @@ class Route:
         stops: LocationIndex values in visit order (depot not included).
         orders: OrderIndex values delivered, grouped in stop order.
         metrics: RouteMetrics from route.route_metrics (miles, minutes, ft3).
+        depart_min: when the vehicle leaves the depot (minutes after
+            midnight), or None = no departure time (M1).
+        wave: dock wave number (1, 2, ...) the vehicle leaves in, or None.
+            Informational; the dock schedule itself is checked elsewhere.
     """
 
     route_id: int                 # 1, 2, 3 ... within the plan
@@ -55,6 +62,8 @@ class Route:
     stops: tuple[int, ...]        # where the van stops, in visit order
     orders: tuple[int, ...]       # what it delivers, grouped by stop
     metrics: RouteMetrics         # miles/minutes/volume + slacks, from route.py
+    depart_min: float | None = None   # leaves the depot at this time; None = no departure time
+    wave: int | None = None           # dock wave number; None = not assigned
 
 
 @dataclass(frozen=True)
@@ -82,6 +91,18 @@ class Solution:
         # The headline cost the solvers try to make small.
         return float(sum(r.metrics.miles_total for r in self.routes))
 
+    def fleet_mix(self) -> dict[str, int]:
+        """How many routes each vehicle type runs.
+
+        Output:
+            dict vehicle name -> number of routes, in order of first
+            appearance. Types with no route are not listed; {} for no routes.
+        """
+        mix: dict[str, int] = {}
+        for r in self.routes:
+            mix[r.vehicle] = mix.get(r.vehicle, 0) + 1       # count one more route of this type
+        return mix
+
     def utilization(self) -> pd.DataFrame:
         """How full each route is on each limit, in percent.
 
@@ -89,7 +110,10 @@ class Solution:
             DataFrame indexed by route_id, columns volume_pct, drive_pct,
             duty_pct, span_pct. Each = used / limit x 100, where
             limit = used + slack (so no limits need to be passed in).
-            A zero limit gives NaN instead of a division error.
+            The span slack is measured against the route's span_limit_min, so
+            with a departure time span_pct is against the shortened limit.
+            A limit of zero or less (e.g. service would start after the
+            window closes) gives NaN instead of a meaningless percent.
         """
         rows = []                                            # one dict per route
         for r in self.routes:
@@ -99,8 +123,8 @@ class Solution:
                 used = getattr(m, used_name)                 # e.g. drive_min = 603
                 # slack = limit - used, so used + slack gives the limit back.
                 limit = used + getattr(m, slack_name)        # e.g. 603 + 57 = 660
-                # Percent of the limit used; NaN if the limit is 0 (no dividing by 0).
-                row[f"{label}_pct"] = used / limit * 100 if limit else float("nan")
+                # Percent of the limit used; NaN if the limit is 0 or less (no dividing by 0).
+                row[f"{label}_pct"] = used / limit * 100 if limit > 0 else float("nan")
             rows.append(row)
         # Name the columns even when there are no routes, so the table shape is fixed.
         cols = ["route_id"] + [f"{label}_pct" for label, _, _ in LIMITS]
@@ -128,10 +152,12 @@ class Solution:
 
         Output:
             DataFrame with route, vehicle, n_stops, n_orders, stops (e.g.
-            "4-7"), the 7 metrics, the 4 utilization %, and feasible.
-            The total row adds up the additive columns (counts, miles,
-            minutes driven/unloaded/on duty, volume); span and the
-            percentages do not add up, so they are left empty there.
+            "4-7"), the 7 metrics, depart_min and wave, service_start_min
+            (when the first delivery starts), span_limit_min and span_slack_min
+            (span room left against that limit), the 4 utilization %, and
+            feasible. The total row adds up the additive columns (counts,
+            miles, minutes driven/unloaded/on duty, volume); span, the times
+            and the percentages do not add up, so they are left empty there.
         """
         util = self.utilization()                            # the 4 % per route
         rows = []
@@ -141,6 +167,10 @@ class Solution:
                    "n_stops": len(r.stops), "n_orders": len(r.orders),
                    "stops": "-".join(str(s) for s in r.stops)}
             row.update({c: getattr(r.metrics, c) for c in METRIC_COLS})   # the 7 numbers
+            row.update({"depart_min": r.depart_min, "wave": r.wave,        # M2: when it leaves and in which wave
+                        "service_start_min": r.metrics.service_start_min,  # when the first delivery starts
+                        "span_limit_min": r.metrics.span_limit_min,        # span allowed from that start
+                        "span_slack_min": r.metrics.slack_span_min})       # room left against that limit
             row.update(util.loc[r.route_id].to_dict())        # the 4 percentages
             row["feasible"] = r.metrics.feasible              # passes all 4 limits?
             rows.append(row)
@@ -169,6 +199,7 @@ class Solution:
             # Columns that repeat on every row of this route.
             common = {"route_id": r.route_id, "vehicle": r.vehicle,
                       **{c: getattr(r.metrics, c) for c in METRIC_COLS},
+                      "depart_min": r.depart_min, "wave": r.wave,   # None = empty cell (no departure)
                       "method": self.method, "runtime_s": self.runtime_s}
             # --- leave the depot (no order) ------------------------------------
             rows.append({**common, "LocationIndex": depot, "OrderIndex": None})
@@ -180,11 +211,14 @@ class Solution:
             # --- return to the depot (no order) --------------------------------
             rows.append({**common, "LocationIndex": depot, "OrderIndex": None})
         # columns=CSV_COLS fixes the column order (and gives a header if empty).
-        pd.DataFrame(rows, columns=CSV_COLS).to_csv(path, index=False)
+        table = pd.DataFrame(rows, columns=CSV_COLS)
+        # Whole numbers with gaps: "Int64" (capital I) writes 1, not 1.0, and an empty cell for None.
+        table["wave"] = table["wave"].astype("Int64")
+        table.to_csv(path, index=False)
 
 
 def make_solution(
-    route_specs: Sequence[tuple[str, Sequence[int], Sequence[int]]],
+    route_specs: Sequence[tuple],
     instance: Instance,
     method: str,
     runtime_s: float,
@@ -192,9 +226,15 @@ def make_solution(
     """Build a Solution from plain route descriptions.
 
     Inputs:
-        route_specs: list of (vehicle_name, stops in visit order, orders).
+        route_specs: list of (vehicle_name, stops in visit order, orders),
+            optionally followed by depart_min (minutes after midnight, None =
+            no departure time) and then wave (dock wave number or None):
+            (vehicle, stops, orders), (vehicle, stops, orders, depart_min) or
+            (vehicle, stops, orders, depart_min, wave). Any other length
+            raises ValueError.
         instance: problem instance (metrics come from route.route_metrics,
-            which also rejects invalid routes with ValueError).
+            called with each route's depart_min; it also rejects invalid
+            routes with ValueError).
         method: solver name.
         runtime_s: solver runtime (seconds).
     Output:
@@ -205,7 +245,13 @@ def make_solution(
     where = instance.orders["LocationIndex"]                 # each order's location
     routes = []
     # enumerate(..., start=1) numbers the routes 1, 2, 3 ...
-    for route_id, (vehicle, stops, orders) in enumerate(route_specs, start=1):
+    for route_id, spec in enumerate(route_specs, start=1):
+        if not 3 <= len(spec) <= 5:
+            raise ValueError(f"route spec {route_id} has {len(spec)} items; expected 3 to 5 "
+                             "(vehicle, stops, orders[, depart_min[, wave]])")
+        vehicle, stops, orders, *extra = spec
+        depart_min = extra[0] if len(extra) > 0 else None    # no departure unless the spec gives one
+        wave = extra[1] if len(extra) > 1 else None
         stops = tuple(int(s) for s in stops)                 # plain ints, frozen as a tuple
         # position[stop] = where that stop comes in the route (0, 1, 2 ...).
         position = {s: i for i, s in enumerate(stops)}
@@ -216,6 +262,9 @@ def make_solution(
         orders = tuple(sorted((int(o) for o in orders),
                               key=lambda o: position.get(where.get(o), len(stops))))
         # The single source of route numbers: route.py.
-        m = route_metrics(stops, orders, instance, instance.params.vehicle(vehicle))
-        routes.append(Route(route_id, vehicle, stops, orders, m))
+        m = route_metrics(stops, orders, instance, instance.params.vehicle(vehicle),
+                          depart_min=depart_min)
+        routes.append(Route(route_id, vehicle, stops, orders, m,
+                            None if depart_min is None else float(depart_min),
+                            None if wave is None else int(wave)))
     return Solution(tuple(routes), method, float(runtime_s))
