@@ -14,8 +14,8 @@ pip install -r requirements.txt    # numpy 2.5.4, pandas 3.1.1
 Run everything from the project folder, with the environment from "Setup" activated. The runner has two choices:
 
 ```bash
-python experiments/run_selection.py                 # Final: the best plan found, 1,583 miles (about 30 seconds)
-python experiments/run_selection.py Clarke-Wright   # Clarke-Wright + local search, 1,607 miles (about 1 second)
+python Run_Scripts/run_selection.py                 # Final: the best plan found, 1,583 miles (30 to 90 seconds, depending on the machine)
+python Run_Scripts/run_selection.py Clarke-Wright   # Clarke-Wright + local search, 1,607 miles (about 1 second)
 ```
 
 | Choice | What it runs | Result |
@@ -45,7 +45,7 @@ See `runbook.md` for the environment, the step-by-step workflow and known limita
 ## Layout
 | Role | Path | Purpose |
 |---|---|---|
-| **Run** | `experiments/run_selection.py` | The one-command runner: Final (default) or Clarke-Wright; validates and saves the plan |
+| **Run** | `Run_Scripts/run_selection.py` | The one-command runner: Final (default) or Clarke-Wright; validates and saves the plan |
 | **Data** | `data/csv/` | Monday instance CSVs (`ie7200_Mon_*.csv`) |
 | **Data ingestion** | `src/dispatch/ingest/params.py` | `Params`, `VehicleType` dataclasses, read from the parameters CSV |
 | | `src/dispatch/ingest/data.py` | `load_instance` -> `Instance` (orders, locations, distance matrix) |

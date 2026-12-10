@@ -1,8 +1,8 @@
 """Run one of two solutions of the M2 problem (mixed fleet of Vans and Straight Trucks, dock waves) and save its plan.
 
 Choose one (from the project folder):
-    python experiments/run_selection.py                 # Final (the default): the best plan found, 1,583 miles, about 30 s
-    python experiments/run_selection.py Clarke-Wright   # the Clarke-Wright heuristic plus local search, 1,607 miles, about 1 s
+    python Run_Scripts/run_selection.py                 # Final (the default): the best plan found, 1,583 miles, 30 to 90 s depending on the machine
+    python Run_Scripts/run_selection.py Clarke-Wright   # the Clarke-Wright heuristic plus local search, 1,607 miles, about 1 s
 
     Final           LNS (large neighbourhood search) from the hand-built plan, seed 0, 50 rounds
     Clarke-Wright   mixed-fleet Clarke-Wright with re-sequenced routes, then local search
@@ -42,7 +42,7 @@ DEFAULT_CHOICE = "final"
 # =============================================================================
 
 CHOICES = {                    # key -> (name shown, what it runs, what to expect)
-    "final": ("Final", f"LNS from the hand-built plan, seed {BEST_SEED}, {BEST_ROUNDS} rounds", "1,583 mi, about 30 s"),
+    "final": ("Final", f"LNS from the hand-built plan, seed {BEST_SEED}, {BEST_ROUNDS} rounds", "1,583 mi, 30 to 90 s depending on the machine"),
     "clarke-wright": ("Clarke-Wright", "mixed-fleet Clarke-Wright with re-sequenced routes, then local search",
                       "1,607 mi, about 1 s"),
 }
@@ -125,7 +125,7 @@ def summary_markdown(choice: str, sol, n_orders: int) -> str:
         "## Routes (stops in visit order, depot at both ends)", "",
         _md_table(["Route", "Vehicle", "Stops", "Orders", "Miles", "Drive (min)", "Unload (min)", "Duty (min)", "Span (min)",
                    "Volume (ft3)", "Departs (min)", "Wave"], routes), "",
-        f"Reproduce: `python experiments/run_selection.py {choice}`", ""])
+        f"Reproduce: `python Run_Scripts/run_selection.py {choice}`", ""])
 
 
 def run_method(choice: str, instance, params, out_dir: Path) -> dict:

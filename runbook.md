@@ -18,8 +18,8 @@ Run from the project folder with the environment turned on. There are two choice
 
 | Command | What it runs | Result | Time |
 |---|---|---|---|
-| `python experiments/run_selection.py` | **Final**: large neighbourhood search (LNS) from the hand-built plan, seed 0, 50 rounds | 1,583 miles, 4 Vans + 2 Straight Trucks | about 30 s |
-| `python experiments/run_selection.py Clarke-Wright` | **Clarke-Wright** with re-sequenced routes, then local search | 1,607 miles, 3 Vans + 3 Straight Trucks | about 1 s |
+| `python Run_Scripts/run_selection.py` | **Final**: large neighbourhood search (LNS) from the hand-built plan, seed 0, 50 rounds | 1,583 miles, 4 Vans + 2 Straight Trucks | 30 to 90 s, depending on the machine |
+| `python Run_Scripts/run_selection.py Clarke-Wright` | **Clarke-Wright** with re-sequenced routes, then local search | 1,607 miles, 3 Vans + 3 Straight Trucks | about 1 s |
 
 1. **Put the data in place.** The instance CSVs live in `data/csv/` (`ie7200_Mon_parameters.csv`, `_locations.csv`,
    `_orders.csv`, `_distance.csv`, `_vehicle_types.csv`). Limits (capacity, 660 / 840 / 600 minutes, speed, dock) come only from the parameters CSV.
